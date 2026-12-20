@@ -1650,6 +1650,8 @@ func (pc *partitionConsumer) MessageReceived(response *pb.CommandMessage, header
 	if isChunkedMsg {
 		processedPayloadBuffer = pc.processMessageChunk(processedPayloadBuffer, msgMeta, pbMsgID)
 		if processedPayloadBuffer == nil {
+			// No message will reach the dispatcher to return this chunk's permit.
+			pc.availablePermits.inc()
 			return nil
 		}
 	}
@@ -1899,9 +1901,6 @@ func (pc *partitionConsumer) processMessageChunk(compressedPayload internal.Buff
 		partitionIdx: pc.partitionIdx,
 	}
 
-	if msgMeta.GetChunkId() != msgMeta.GetNumChunksFromMsg()-1 {
-		pc.availablePermits.inc()
-	}
 	if chunkID == 0 {
 		// Handle ack hole case when receive duplicated chunks.
 		// There are two situation that receives chunks with the same sequence ID and chunk ID.

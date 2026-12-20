@@ -1630,6 +1630,52 @@ func TestPartitionConsumerKeepsKeyB64Flag(t *testing.T) {
 	assert.False(t, messages[1].keyB64Encoded)
 }
 
+func TestChunkFlowPermits(t *testing.T) {
+	rpc := &flowCapturingRPCClient{}
+	pc := newPermitRegressionConsumer(rpc)
+	pc.options.autoReceiverQueueSize = false
+	pc.maxQueueSize = 1
+	pc.options.expireTimeOfIncompleteChunk = time.Minute
+	pc.chunkedMsgCtxMap = newChunkedMsgCtxMap(1, pc)
+	defer pc.chunkedMsgCtxMap.Close()
+	pc.unAckChunksTracker = newUnAckChunksTracker(pc)
+	pc.queueCh = make(chan []*message, 1)
+	pc.metrics = newTestMetrics()
+	pc.decryptor = crypto.NewNoopDecryptor()
+	pc.ackGroupingTracker = &nonPersistentAckGroupingTracker{}
+
+	receive := func(entry uint64, uuid string, chunk int32) {
+		t.Helper()
+		cmd := &pb.CommandMessage{
+			MessageId: &pb.MessageIdData{LedgerId: proto.Uint64(1), EntryId: proto.Uint64(entry)},
+		}
+		meta := &pb.MessageMetadata{
+			ProducerName: proto.String("p"), SequenceId: proto.Uint64(0), PublishTime: proto.Uint64(1),
+			Uuid: proto.String(uuid), ChunkId: proto.Int32(chunk),
+			NumChunksFromMsg: proto.Int32(2), TotalChunkMsgSize: proto.Int32(10),
+		}
+		require.NoError(t, pc.MessageReceived(cmd, internal.NewBufferWrapper(keyFlagFrame(t, meta))))
+		pc.drainFlowQueue()
+	}
+
+	// Resuming between chunks can leave the final chunk without its first chunk.
+	receive(1, "orphan", 1)
+	require.Empty(t, pc.queueCh)
+	require.Equal(t, []uint32{1}, rpc.flowPermits())
+
+	// An intermediate chunk also returns one permit, but the assembled message
+	// keeps its permit until the dispatcher delivers it.
+	receive(2, "complete", 0)
+	require.Empty(t, pc.queueCh)
+	require.Equal(t, []uint32{1, 1}, rpc.flowPermits())
+	receive(3, "complete", 1)
+	require.Len(t, pc.queueCh, 1)
+	messages := <-pc.queueCh
+	require.Len(t, messages, 1)
+	require.Equal(t, []byte("hellohello"), messages[0].Payload())
+	require.Equal(t, []uint32{1, 1}, rpc.flowPermits())
+}
+
 func TestMessageSequenceIDForeignValue(t *testing.T) {
 	seq, ok := v5bridge.MessageSequenceID("x")
 	assert.False(t, ok)
