@@ -2093,6 +2093,52 @@ func TestAutomaticSequenceIDAfterApplicationProvidedIDInBatch(t *testing.T) {
 		"the broker would drop an automatic id up to 100 as a duplicate")
 }
 
+// The broker deduplicates a whole batch by its first sequence id. If a replay of 0
+// shares the second batch with 2, it drops the new message as well (#1395).
+func TestBatchedResendDoesNotHideNewMessages(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	send := func(id int64) {
+		p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("msg"), SequenceID: &id}, false))
+	}
+
+	send(0)
+	send(1)
+	p.internalFlushCurrentBatch()
+	send(0)
+	send(2)
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 3)
+	for i, want := range []struct {
+		first, highest uint64
+		count          int32
+	}{{0, 1, 2}, {0, 0, 1}, {2, 3, 2}} {
+		require.Equal(t, want.first, cnx.sends[i].GetSequenceId())
+		require.Equal(t, want.highest, cnx.sends[i].GetHighestSequenceId())
+		require.Equal(t, want.count, cnx.sends[i].GetNumMessages())
+	}
+}
+
+// A replay can also arrive before the original batch has been flushed. It must
+// neither join that batch nor share a batch with the next automatic id.
+func TestBatchedResendWhileOriginalIsBuffered(t *testing.T) {
+	cnx := &frameRecordingConnection{}
+	p := newSequenceTestProducer(t, cnx)
+	for _, id := range []int64{5, 6, 6} {
+		p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("msg"), SequenceID: &id}, false))
+	}
+	p.internalSend(prepareSend(t, p, &ProducerMessage{Payload: []byte("auto")}, false))
+	p.internalFlushCurrentBatch()
+
+	require.Len(t, cnx.sends, 3)
+	require.Equal(t, int32(2), cnx.sends[0].GetNumMessages())
+	require.Equal(t, uint64(6), cnx.sends[1].GetSequenceId())
+	require.Equal(t, int32(1), cnx.sends[1].GetNumMessages())
+	require.Equal(t, uint64(7), cnx.sends[2].GetSequenceId())
+}
+
 // An automatic id taken on the event loop after an application-provided one is above it, whether
 // the message with the application-provided id is batched or not. A chunking producer takes its ids
 // before the request is enqueued, where an application-provided id leaves the automatic ids as they

@@ -965,6 +965,15 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 	p.log.Debug("Received send request: ", *sr.msg)
 
 	if sr.sendAsBatch {
+		// The broker deduplicates a batch by its first sequence id. Isolate a possible
+		// resend so it cannot cause new messages to be dropped or be stored with them.
+		// Check before generating the metadata, which advances the next automatic id.
+		id := sr.msg.SequenceID
+		possibleResend := id != nil && *id >= 0 && uint64(*id) < atomic.LoadUint64(p.sequenceIDGenerator)
+		if possibleResend {
+			p.internalFlushCurrentBatch()
+		}
+
 		smm := p.genSingleMessageMetadataInBatch(sr.msg, int(sr.uncompressedSize))
 		multiSchemaEnabled := !p.options.DisableMultiSchema
 
@@ -986,7 +995,7 @@ func (p *partitionProducer) internalSend(sr *sendRequest) {
 			}
 		}
 
-		if sr.flushImmediately {
+		if sr.flushImmediately || possibleResend {
 			p.internalFlushCurrentBatch()
 		}
 		return
