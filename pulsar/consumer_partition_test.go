@@ -283,6 +283,52 @@ func TestDispatcherReconnectReleasesDroppedBatchMemory(t *testing.T) {
 		"incomingMessages is not decremented for the batch dropped on reconnect")
 }
 
+// On reconnect, grabConn clears both batches before the dispatcher receives the
+// new connection event. Neither batch should still count against the client limit.
+func TestReconnectReleasesHeldAndQueuedMessages(t *testing.T) {
+	brokerURL, _ := url.Parse("pulsar://localhost:6650")
+	cnx := newSpyConnection()
+	c := &client{
+		cnxPool: &grabConnMockPool{cnx: cnx},
+		rpcClient: &grabConnSpyRPCClient{cnx: cnx, lookupResult: &internal.LookupResult{
+			LogicalAddr: brokerURL, PhysicalAddr: brokerURL,
+		}},
+		log:      log.DefaultNopLogger(),
+		memLimit: internal.NewMemoryLimitController(defaultMemoryLimitBytes, defaultMemoryLimitTriggerThreshold),
+	}
+	opts := &partitionConsumerOpts{
+		topic:                 "persistent://public/default/test",
+		subscription:          "sub",
+		receiverQueueSize:     1000,
+		autoReceiverQueueSize: true,
+		backOffPolicyFunc:     func() backoff.Policy { return &fixedBackoffPolicy{} },
+	}
+	pc, err := newPartitionConsumer(nil, c, opts, make(chan ConsumerMessage), &dlqRouter{}, newTestMetrics(), true)
+	require.NoError(t, err)
+	defer pc.Close()
+
+	// Wait for the initial connection event before delivering the first batch.
+	require.Eventually(t, func() bool {
+		pc.permitMu.Lock()
+		defer pc.permitMu.Unlock()
+		return pc.permitsInitialized
+	}, 5*time.Second, time.Millisecond)
+
+	// No application reader, so the dispatcher holds the first batch locally.
+	require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+	require.Eventually(t, func() bool { return len(pc.queueCh) == 0 }, 5*time.Second, time.Millisecond)
+	require.NoError(t, pc.MessageReceived(nil, internal.NewBufferWrapper(rawBatchMessage10)))
+	require.Len(t, pc.queueCh, 1)
+	require.EqualValues(t, 100, c.memLimit.CurrentUsage())
+	require.EqualValues(t, 20, pc.incomingMessages.Load())
+
+	pc.reconnectToBroker(nil)
+
+	assert.Empty(t, pc.queueCh)
+	assert.Zero(t, c.memLimit.CurrentUsage())
+	assert.Zero(t, pc.incomingMessages.Load())
+}
+
 // TestCloseReleasesMemoryOfBufferedMessages verifies that, with the auto-scaled receiver queue,
 // closing the consumer releases the memory reserved for the messages that are still buffered
 // when it closes, so the client's memory usage stays balanced.
